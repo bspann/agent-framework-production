@@ -1,0 +1,124 @@
+name: Build and Deploy
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: 'Environment to deploy to'
+        required: true
+        default: 'prod'
+        type: choice
+        options:
+          - dev
+          - staging
+          - prod
+
+env:
+  DOTNET_VERSION: '8.0.x'
+  AZURE_WEBAPP_NAME: agent-service-prod
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+    
+    - name: Setup .NET
+      uses: actions/setup-dotnet@v4
+      with:
+        dotnet-version: ${{ env.DOTNET_VERSION }}
+    
+    - name: Restore dependencies
+      run: dotnet restore src/AgentService/AgentService.csproj
+    
+    - name: Build
+      run: dotnet build src/AgentService/AgentService.csproj --configuration Release --no-restore
+    
+    - name: Test
+      run: |
+        if [ -d "tests" ]; then
+          dotnet test --configuration Release --no-build --verbosity normal
+        else
+          echo "No tests directory found, skipping tests"
+        fi
+    
+    - name: Publish
+      run: dotnet publish src/AgentService/AgentService.csproj -c Release -o ./publish
+    
+    - name: Upload artifact
+      uses: actions/upload-artifact@v4
+      with:
+        name: app
+        path: ./publish
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    environment: production
+    
+    steps:
+    - name: Download artifact
+      uses: actions/download-artifact@v4
+      with:
+        name: app
+        path: ./publish
+    
+    - name: Login to Azure
+      uses: azure/login@v1
+      with:
+        creds: ${{ secrets.AZURE_CREDENTIALS }}
+    
+    - name: Deploy to Azure Web App
+      uses: azure/webapps-deploy@v2
+      with:
+        app-name: ${{ env.AZURE_WEBAPP_NAME }}
+        package: ./publish
+    
+    - name: Health check
+      run: |
+        echo "Waiting for deployment to stabilize..."
+        sleep 30
+        
+        HEALTH_URL="https://${{ env.AZURE_WEBAPP_NAME }}.azurewebsites.net/health"
+        
+        for i in {1..5}; do
+          STATUS=$(curl -s -o /dev/null -w "%{http_code}" $HEALTH_URL)
+          if [ "$STATUS" -eq 200 ]; then
+            echo "✅ Health check passed"
+            exit 0
+          fi
+          echo "Attempt $i: Status $STATUS, retrying..."
+          sleep 10
+        done
+        
+        echo "❌ Health check failed after 5 attempts"
+        exit 1
+
+  deploy-infra:
+    runs-on: ubuntu-latest
+    if: github.event_name == 'workflow_dispatch'
+    
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+    
+    - name: Login to Azure
+      uses: azure/login@v1
+      with:
+        creds: ${{ secrets.AZURE_CREDENTIALS }}
+    
+    - name: Deploy Bicep
+      uses: azure/arm-deploy@v1
+      with:
+        subscriptionId: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+        resourceGroupName: rg-agent-service
+        template: ./infra/main.bicep
+        parameters: environment=${{ github.event.inputs.environment }}
+        failOnStdErr: false
